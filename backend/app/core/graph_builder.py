@@ -4,6 +4,7 @@ from app.models.graph import (
     ClusterInfo,
     ClusterNodeData,
     ContainerInfo,
+    ContainerPort,
     EdgeData,
     EdgeType,
     Graph,
@@ -21,6 +22,7 @@ from app.models.graph import (
     NodeType,
     PodData,
     PodPhase,
+    SelectorExpression,
     ServiceData,
     ServicePort,
     ServiceType,
@@ -73,32 +75,79 @@ class GraphBuilder:
             for np in self._k8s.list_network_policies().items:
                 self.graph.upsert_node(self._build_network_policy_node(np))
 
-            self._derive_all_edges()
+            self.graph.replace_edges(self._derive_edges(self.graph))
             self.is_ready = True
 
     def handle_event(self, resource_type, event_type, raw_obj) -> GraphDelta:
         with self._lock:
             if event_type == "DELETED":
                 meta = raw_obj.metadata
-                name = meta.name
-                ns = getattr(meta, "namespace", None)
-                node_id = self._make_id(resource_type, name, ns)
-                self.graph.remove_node(node_id)
-                return GraphDelta(event=WatchEventType.DELETED, node_id=node_id)
+                node_id = self._make_id(resource_type, meta.name, getattr(meta, "namespace", None))
+                added, removed = self._delete_node(node_id)
+                return GraphDelta(
+                    event=WatchEventType.DELETED,
+                    node_id=node_id,
+                    edges_added=added,
+                    edges_removed=removed,
+                )
 
             node = self._build_node(resource_type, raw_obj)
             if node is None:
                 return GraphDelta(event=WatchEventType.MODIFIED)
 
-            self.graph.upsert_node(node)
-            edges_added, edge_ids_removed = self._recompute_edges_for_node(node)
+            added, removed = self._store_node(node)
             event = WatchEventType.ADDED if event_type == "ADDED" else WatchEventType.MODIFIED
             return GraphDelta(
                 event=event,
                 node=node,
-                edges_added=edges_added,
-                edges_removed=edge_ids_removed,
+                edges_added=added,
+                edges_removed=removed,
             )
+
+    # The API and the tracer read the graph without the lock. So the edges are
+    # derived from a copy first, and the graph is updated in an order that never
+    # leaves an edge pointing at a missing node.
+
+    def _store_node(self, node: GraphNode) -> tuple[list[GraphEdge], list[str]]:
+        """Adds or replaces a node. Returns (edges added or changed, edge ids removed)."""
+        old = self.graph.get_node(node.id)
+        if old is not None and self._edge_inputs(old) == self._edge_inputs(node):
+            self.graph.upsert_node(node)
+            return [], []
+        others = [n for n in self.graph.nodes if n.id != node.id]
+        edges, changes = self._edges_after_event(node, Graph(nodes=[*others, node]))
+        self.graph.upsert_node(node)
+        self.graph.replace_edges(edges)
+        return changes
+
+    def _delete_node(self, node_id: str) -> tuple[list[GraphEdge], list[str]]:
+        node = self.graph.get_node(node_id)
+        if node is None:
+            return [], []
+        others = [n for n in self.graph.nodes if n.id != node_id]
+        edges, changes = self._edges_after_event(node, Graph(nodes=others))
+        self.graph.replace_edges(edges)
+        self.graph.remove_node(node_id)
+        return changes
+
+    def _edges_after_event(self, node: GraphNode, after: Graph):
+        """Returns (all edges by id, (edges added or changed, edge ids removed)).
+
+        ``after`` holds the nodes as they are after the event on ``node``. A pod
+        can only affect edges that touch it, so the others are kept: pod events
+        are too frequent to derive everything. Any other event derives all edges.
+        """
+        pod_id = node.id if node.type == NodeType.POD else None
+        kept: dict[str, GraphEdge] = {}
+        old: dict[str, GraphEdge] = {}
+        for edge in self.graph.edges:
+            affected = pod_id is None or pod_id in (edge.source, edge.target)
+            (old if affected else kept)[edge.id] = edge
+
+        new = self._derive_edges(after, pod_id)
+        added = [e for e in new.values() if e != old.get(e.id)]
+        removed = [edge_id for edge_id in old if edge_id not in new]
+        return {**kept, **new}, (added, removed)
 
     def _make_id(self, resource_type, name, namespace):
         if resource_type == "namespace":
@@ -217,6 +266,14 @@ class GraphBuilder:
                 name=c.name,
                 image=c.image,
                 ports=ports,
+                port_details=[
+                    ContainerPort(
+                        name=p.name,
+                        container_port=p.container_port,
+                        protocol=p.protocol or "TCP",
+                    )
+                    for p in (c.ports or [])
+                ],
                 ready=cs.ready if cs else False,
                 restart_count=cs.restart_count if cs else 0,
             ))
@@ -245,6 +302,7 @@ class GraphBuilder:
                 containers=containers,
                 ready=ready,
                 restart_count=total_restarts,
+                host_network=bool(pod_obj.spec.host_network),
             ),
         )
 
@@ -346,23 +404,34 @@ class GraphBuilder:
         namespace = meta.namespace
         spec = np_obj.spec
 
-        pod_selector = dict((spec.pod_selector.match_labels or {}) if spec.pod_selector else {})
+        def _map_labels(selector):
+            return dict((selector.match_labels or {}) if selector else {})
+
+        def _map_expressions(selector):
+            return [
+                SelectorExpression(key=e.key, operator=e.operator, values=list(e.values or []))
+                for e in ((selector.match_expressions or []) if selector else [])
+            ]
+
         policy_types = list(spec.policy_types or [])
 
         def _map_peers(peer_list):
             peers = []
             for p in (peer_list or []):
-                ip_block = p.ip_block.cidr if p.ip_block else None
                 peers.append(NetworkPolicyPeer(
-                    pod_selector=dict((p.pod_selector.match_labels or {}) if p.pod_selector else {}),
-                    namespace_selector=dict((p.namespace_selector.match_labels or {}) if p.namespace_selector else {}),
-                    ip_block=ip_block,
+                    pod_selector=_map_labels(p.pod_selector),
+                    pod_selector_expressions=_map_expressions(p.pod_selector),
+                    namespace_selector=_map_labels(p.namespace_selector),
+                    namespace_selector_expressions=_map_expressions(p.namespace_selector),
+                    has_namespace_selector=p.namespace_selector is not None,
+                    ip_block=p.ip_block.cidr if p.ip_block else None,
+                    ip_block_except=list(p.ip_block._except or []) if p.ip_block else [],
                 ))
             return peers
 
         def _map_ports(port_list):
             return [
-                NetworkPolicyPort(protocol=p.protocol or "TCP", port=p.port)
+                NetworkPolicyPort(protocol=p.protocol or "TCP", port=p.port, end_port=p.end_port)
                 for p in (port_list or [])
             ]
 
@@ -387,7 +456,8 @@ class GraphBuilder:
             label=name,
             namespace=namespace,
             data=NetworkPolicyData(
-                pod_selector=pod_selector,
+                pod_selector=_map_labels(spec.pod_selector),
+                pod_selector_expressions=_map_expressions(spec.pod_selector),
                 policy_types=policy_types,
                 ingress_rules=ingress_rules,
                 egress_rules=egress_rules,
@@ -408,60 +478,89 @@ class GraphBuilder:
             data=data or EdgeData(),
         )
 
-    def _derive_edges_for_pod(self, pod_node: GraphNode) -> list:
-        edges = []
-        pod_data = pod_node.data
-        ns = pod_node.namespace
+    @staticmethod
+    def _edge_inputs(node: GraphNode):
+        """Everything _derive_edges reads from a node besides its id and namespace.
 
-        ns_node_id = f"namespace/{ns}"
-        if self.graph.get_node(ns_node_id):
+        An event that leaves this unchanged can't change any edge. Most can't: pod
+        status updates, and the replay of every object when a watch restarts.
+        Keep it in step with _derive_edges.
+        """
+        data = node.data
+        if node.type == NodeType.POD:
+            return data.labels, data.node_name
+        if node.type == NodeType.NAMESPACE:
+            return data.labels
+        if node.type == NodeType.SERVICE:
+            return data.selector
+        if node.type == NodeType.INGRESS:
+            return data.rules
+        if node.type == NodeType.NETWORK_POLICY:
+            return data
+        return None  # cluster nodes: only their existence matters
+
+    def _derive_edges(self, graph: Graph, pod_id: str | None = None) -> dict[str, GraphEdge]:
+        """All edges for the graph's nodes, by id. The graph's own edges are ignored.
+
+        With ``pod_id``, only the edges that touch that pod. Each edge type is
+        derived from one side only, so the result doesn't depend on the order of
+        the nodes.
+        """
+        only_pod = None
+        if pod_id is not None:
+            only_pod = graph.get_node(pod_id)
+            if only_pod is None:
+                return {}
+
+        pods = graph.nodes_by_type(NodeType.POD)
+        pods_by_namespace: dict[str, list[GraphNode]] = {}
+        for pod in pods:
+            pods_by_namespace.setdefault(pod.namespace, []).append(pod)
+
+        edges: dict[str, GraphEdge] = {}
+        for node in graph.nodes:
+            namespace_pods = pods_by_namespace.get(node.namespace, [])
+            if node.type == NodeType.POD:
+                if only_pod and node.id != pod_id:
+                    continue
+                new_edges = self._derive_edges_for_pod(node, graph)
+            elif node.type == NodeType.SERVICE:
+                if only_pod:
+                    namespace_pods = [p for p in namespace_pods if p.id == pod_id]
+                new_edges = self._derive_edges_for_service(node, namespace_pods)
+            elif node.type == NodeType.INGRESS and not only_pod:
+                new_edges = self._derive_edges_for_ingress(node, graph)
+            elif node.type == NodeType.NETWORK_POLICY:
+                new_edges = self._derive_edges_for_network_policy(
+                    node, graph, pods, namespace_pods, only_pod)
+            else:
+                continue
+            edges.update((edge.id, edge) for edge in new_edges)
+        return edges
+
+    def _derive_edges_for_pod(self, pod_node: GraphNode, graph: Graph) -> list[GraphEdge]:
+        edges = []
+        ns_node_id = f"namespace/{pod_node.namespace}"
+        if graph.get_node(ns_node_id):
             edges.append(self._make_edge(EdgeType.POD_TO_NAMESPACE, pod_node.id, ns_node_id))
 
-        if pod_data.node_name:
-            cluster_node_id = f"node/{pod_data.node_name}"
-            if self.graph.get_node(cluster_node_id):
+        if pod_node.data.node_name:
+            cluster_node_id = f"node/{pod_node.data.node_name}"
+            if graph.get_node(cluster_node_id):
                 edges.append(self._make_edge(EdgeType.POD_TO_NODE, pod_node.id, cluster_node_id))
 
-        pod_labels = pod_data.labels
-        for svc_node in self.graph.nodes_by_type(NodeType.SERVICE):
-            if svc_node.namespace != ns:
-                continue
-            if self._label_selector_matches(svc_node.data.selector, pod_labels):
-                edges.append(self._make_edge(EdgeType.SERVICE_SELECTS_POD, svc_node.id, pod_node.id))
-
         return edges
 
-    def _derive_edges_for_service(self, svc_node: GraphNode) -> list:
-        edges = []
-        ns = svc_node.namespace
-        selector = svc_node.data.selector
+    def _derive_edges_for_service(
+        self, svc_node: GraphNode, namespace_pods: list[GraphNode],
+    ) -> list[GraphEdge]:
+        return [
+            self._make_edge(EdgeType.SERVICE_SELECTS_POD, svc_node.id, pod_node.id)
+            for pod_node in namespace_pods
+            if self._label_selector_matches(svc_node.data.selector, pod_node.data.labels)
+        ]
 
-        for pod_node in self.graph.nodes_by_type(NodeType.POD):
-            if pod_node.namespace != ns:
-                continue
-            if self._label_selector_matches(selector, pod_node.data.labels):
-                edges.append(self._make_edge(EdgeType.SERVICE_SELECTS_POD, svc_node.id, pod_node.id))
-
-        svc_name = svc_node.label
-        for ing_node in self.graph.nodes_by_type(NodeType.INGRESS):
-            if ing_node.namespace != ns:
-                continue
-            matched_ports = []
-            for rule in ing_node.data.rules:
-                for path in rule.paths:
-                    if path.service_name == svc_name and isinstance(path.service_port, int):
-                        matched_ports.append(path.service_port)
-            if matched_ports:
-                edges.append(self._make_edge(
-                    EdgeType.INGRESS_TO_SERVICE,
-                    ing_node.id,
-                    svc_node.id,
-                    EdgeData(ports=matched_ports),
-                ))
-
-        return edges
-
-    def _derive_edges_for_ingress(self, ing_node: GraphNode) -> list:
+    def _derive_edges_for_ingress(self, ing_node: GraphNode, graph: Graph) -> list[GraphEdge]:
         edges = []
         ns = ing_node.namespace
         seen: dict[str, list] = {}
@@ -469,7 +568,7 @@ class GraphBuilder:
         for rule in ing_node.data.rules:
             for path in rule.paths:
                 svc_id = f"svc/{ns}/{path.service_name}"
-                if self.graph.get_node(svc_id):
+                if graph.get_node(svc_id):
                     port = path.service_port if isinstance(path.service_port, int) else None
                     if svc_id not in seen:
                         seen[svc_id] = []
@@ -486,41 +585,42 @@ class GraphBuilder:
 
         return edges
 
-    def _namespaces_matching_selector(self, selector: dict[str, str]) -> list[str]:
-        if not selector:
-            return [
-                n.label for n in self.graph.nodes
-                if n.type == NodeType.NAMESPACE
-            ]
-        matching = []
-        for n in self.graph.nodes:
-            if n.type != NodeType.NAMESPACE:
-                continue
-            ns_labels = dict(n.data.labels)
-            if "kubernetes.io/metadata.name" not in ns_labels:
-                ns_labels["kubernetes.io/metadata.name"] = n.label
-            if "name" not in ns_labels:
-                ns_labels["name"] = n.label
-            if self._label_selector_matches(selector, ns_labels):
-                matching.append(n.label)
-        return matching
+    def _allowed_pairs(
+        self, peer: NetworkPolicyPeer, np_node: GraphNode, graph: Graph,
+        pods: list[GraphNode], selected_pods: list[GraphNode], only_pod: GraphNode | None,
+    ) -> list[tuple[GraphNode, GraphNode]]:
+        """(selected pod, peer pod) for each pod the peer certainly matches.
 
-    def _derive_edges_for_network_policy(self, np_node: GraphNode) -> list[GraphEdge]:
-        np_data: NetworkPolicyData = np_node.data
-        namespace = np_node.namespace
-        edges = []
-
-        selected_pods = [
-            n for n in self.graph.nodes
-            if n.type == NodeType.POD
-            and n.namespace == namespace
-            and (
-                not np_data.pod_selector
-                or self._label_selector_matches(np_data.pod_selector, n.data.labels)
-            )
+        A pod that can't be evaluated gets no pair. With ``only_pod``, only the
+        pairs that include it.
+        """
+        if only_pod is None:
+            groups = [(selected_pods, pods)]
+        else:
+            groups = [([p for p in selected_pods if p.id == only_pod.id], pods),
+                      (selected_pods, [only_pod])]
+        return [
+            (selected, candidate)
+            for selected_group, candidates in groups if selected_group
+            for candidate in candidates
+            if peer.matches_pod(
+                candidate, np_node.namespace, graph.namespace_labels(candidate.namespace))
+            for selected in selected_group
+            if selected.id != candidate.id
         ]
 
+    def _derive_edges_for_network_policy(
+        self, np_node: GraphNode, graph: Graph, pods: list[GraphNode],
+        namespace_pods: list[GraphNode], only_pod: GraphNode | None,
+    ) -> list[GraphEdge]:
+        np_data: NetworkPolicyData = np_node.data
+        edges = []
+
+        selected_pods = [n for n in namespace_pods if np_data.selects_labels(n.data.labels)]
+
         for selected_pod in selected_pods:
+            if only_pod and selected_pod.id != only_pod.id:
+                continue
             edges.append(GraphEdge(
                 id=f"{np_node.id}\u2192{selected_pod.id}",
                 type=EdgeType.NETPOL_SELECTS_POD,
@@ -540,34 +640,15 @@ class GraphBuilder:
                 if peer.ip_block:
                     continue
 
-                if peer.namespace_selector:
-                    peer_namespaces = self._namespaces_matching_selector(
-                        peer.namespace_selector
-                    )
-                else:
-                    peer_namespaces = [namespace]
-
-                peer_pods = [
-                    n for n in self.graph.nodes
-                    if n.type == NodeType.POD
-                    and n.namespace in peer_namespaces
-                    and (
-                        not peer.pod_selector
-                        or self._label_selector_matches(peer.pod_selector, n.data.labels)
-                    )
-                ]
-
-                for peer_pod in peer_pods:
-                    for selected_pod in selected_pods:
-                        if peer_pod.id == selected_pod.id:
-                            continue
-                        edges.append(GraphEdge(
-                            id=f"{peer_pod.id}\u2192{selected_pod.id}__netpol_ingress__{np_node.id}",
-                            type=EdgeType.NETPOL_ALLOWS_INGRESS,
-                            source=peer_pod.id,
-                            target=selected_pod.id,
-                            data=edge_data,
-                        ))
+                for selected_pod, peer_pod in self._allowed_pairs(
+                        peer, np_node, graph, pods, selected_pods, only_pod):
+                    edges.append(GraphEdge(
+                        id=f"{peer_pod.id}\u2192{selected_pod.id}__netpol_ingress__{np_node.id}",
+                        type=EdgeType.NETPOL_ALLOWS_INGRESS,
+                        source=peer_pod.id,
+                        target=selected_pod.id,
+                        data=edge_data,
+                    ))
 
         for rule in np_data.egress_rules:
             ports = [p.port for p in rule.ports if p.port is not None]
@@ -581,73 +662,14 @@ class GraphBuilder:
                 if peer.ip_block:
                     continue
 
-                if peer.namespace_selector:
-                    peer_namespaces = self._namespaces_matching_selector(
-                        peer.namespace_selector
-                    )
-                else:
-                    peer_namespaces = [namespace]
-
-                peer_pods = [
-                    n for n in self.graph.nodes
-                    if n.type == NodeType.POD
-                    and n.namespace in peer_namespaces
-                    and (
-                        not peer.pod_selector
-                        or self._label_selector_matches(peer.pod_selector, n.data.labels)
-                    )
-                ]
-
-                for selected_pod in selected_pods:
-                    for peer_pod in peer_pods:
-                        if selected_pod.id == peer_pod.id:
-                            continue
-                        edges.append(GraphEdge(
-                            id=f"{selected_pod.id}\u2192{peer_pod.id}__netpol_egress__{np_node.id}",
-                            type=EdgeType.NETPOL_ALLOWS_EGRESS,
-                            source=selected_pod.id,
-                            target=peer_pod.id,
-                            data=edge_data,
-                        ))
+                for selected_pod, peer_pod in self._allowed_pairs(
+                        peer, np_node, graph, pods, selected_pods, only_pod):
+                    edges.append(GraphEdge(
+                        id=f"{selected_pod.id}\u2192{peer_pod.id}__netpol_egress__{np_node.id}",
+                        type=EdgeType.NETPOL_ALLOWS_EGRESS,
+                        source=selected_pod.id,
+                        target=peer_pod.id,
+                        data=edge_data,
+                    ))
 
         return edges
-
-    def _derive_all_edges(self):
-        self.graph.edges.clear()
-        self.graph._edge_index.clear()
-
-        for node in list(self.graph.nodes):
-            if node.type == NodeType.POD:
-                new_edges = self._derive_edges_for_pod(node)
-            elif node.type == NodeType.SERVICE:
-                new_edges = self._derive_edges_for_service(node)
-            elif node.type == NodeType.INGRESS:
-                new_edges = self._derive_edges_for_ingress(node)
-            elif node.type == NodeType.NETWORK_POLICY:
-                new_edges = self._derive_edges_for_network_policy(node)
-            else:
-                continue
-            for edge in new_edges:
-                self.graph.upsert_edge(edge)
-
-    def _recompute_edges_for_node(self, node: GraphNode):
-        existing_edges = self.graph.edges_for_node(node.id)
-        edge_ids_removed = [e.id for e in existing_edges]
-        for eid in edge_ids_removed:
-            self.graph.remove_edge(eid)
-
-        if node.type == NodeType.POD:
-            new_edges = self._derive_edges_for_pod(node)
-        elif node.type == NodeType.SERVICE:
-            new_edges = self._derive_edges_for_service(node)
-        elif node.type == NodeType.INGRESS:
-            new_edges = self._derive_edges_for_ingress(node)
-        elif node.type == NodeType.NETWORK_POLICY:
-            new_edges = self._derive_edges_for_network_policy(node)
-        else:
-            new_edges = []
-
-        for edge in new_edges:
-            self.graph.upsert_edge(edge)
-
-        return new_edges, edge_ids_removed

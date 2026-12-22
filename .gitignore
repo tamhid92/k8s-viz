@@ -3,7 +3,8 @@ docker-compose.yml
 *.md
 k8test.py
 *.env
-
+!.claude/agents/*.md
+!docs/*.md
 # Python
 __pycache__/
 *.pyc

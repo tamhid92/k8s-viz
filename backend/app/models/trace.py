@@ -23,6 +23,10 @@ class HopStatus(str, Enum):
     UNKNOWN     = "unknown"
 
 
+CandidateVerdict = Literal["allowed", "implicit", "blocked", "unknown"]
+TraceVerdict = Literal["allowed", "implicit", "blocked", "mixed", "unknown"]
+
+
 class TraceHop(BaseModel):
     step       : int
     hop_type   : HopType
@@ -41,6 +45,7 @@ class BackendCandidate(BaseModel):
     node_name : str | None
     same_node : bool
     ready     : bool
+    verdict   : CandidateVerdict = "unknown"
 
 
 class TraceResult(BaseModel):
@@ -53,4 +58,6 @@ class TraceResult(BaseModel):
     dns_fqdn     : str | None
     cross_node   : bool
     has_netpol   : bool
+    verdict      : TraceVerdict
+    verdict_reason : str
     error        : str | None = None

@@ -61,10 +61,17 @@ class ServicePort(BaseModel):
     node_port   : int | None = None
 
 
+class ContainerPort(BaseModel):
+    name           : str | None = None
+    container_port : int
+    protocol       : str = "TCP"
+
+
 class ContainerInfo(BaseModel):
     name          : str
     image         : str
     ports         : list[int] = []
+    port_details  : list[ContainerPort] | None = None  # None: not recorded (older snapshot)
     ready         : bool = False
     restart_count : int  = 0
 
@@ -81,15 +88,92 @@ class IngressRule(BaseModel):
     paths : list[IngressPath] = []
 
 
+class SelectorExpression(BaseModel):
+    """One matchExpressions entry."""
+    key      : str
+    operator : str
+    values   : list[str] = []
+
+    def matches(self, labels: dict[str, str]) -> bool | None:
+        """None means the expression can't be evaluated."""
+        if self.operator == "Exists":
+            return self.key in labels
+        if self.operator == "DoesNotExist":
+            return self.key not in labels
+        if self.operator in ("In", "NotIn") and self.values:
+            found = self.key in labels and labels[self.key] in self.values
+            return found if self.operator == "In" else not found
+        return None
+
+
+def _all_match(results: list[bool | None]) -> bool | None:
+    """AND where None is unknown: one False settles it, else any None wins."""
+    if False in results:
+        return False
+    return None if None in results else True
+
+
+def selector_matches(
+    match_labels: dict[str, str],
+    expressions: list[SelectorExpression] | None,
+    labels: dict[str, str] | None,
+) -> bool | None:
+    """Kubernetes LabelSelector semantics: an empty selector matches everything.
+
+    Returns None when the answer isn't known: an unsupported operator,
+    ``expressions`` not recorded (older snapshot), or ``labels`` not known.
+    Not for Service selectors, where empty matches nothing.
+    """
+    if labels is None:
+        return True if not match_labels and expressions == [] else None
+    results: list[bool | None] = [labels.get(k) == v for k, v in match_labels.items()]
+    if expressions is None:
+        results.append(None)
+    else:
+        results.extend(e.matches(labels) for e in expressions)
+    return _all_match(results)
+
+
 class NetworkPolicyPort(BaseModel):
     protocol : str = "TCP"
     port     : int | str | None = None
+    end_port : int | None = None
 
 
 class NetworkPolicyPeer(BaseModel):
-    pod_selector       : dict[str, str] = {}
-    namespace_selector : dict[str, str] = {}
-    ip_block           : str | None = None
+    # The two selectors hold matchLabels only and are {} when missing.
+    # In the fields below them, None means not recorded (older snapshot).
+    pod_selector                   : dict[str, str] = {}
+    namespace_selector             : dict[str, str] = {}
+    ip_block                       : str | None = None
+    pod_selector_expressions       : list[SelectorExpression] | None = None
+    namespace_selector_expressions : list[SelectorExpression] | None = None
+    has_namespace_selector         : bool | None = None
+    ip_block_except                : list[str] | None = None
+
+    def matches_pod(
+        self,
+        pod: GraphNode,
+        policy_namespace: str,
+        namespace_labels: dict[str, str] | None,
+    ) -> bool | None:
+        """Whether the selectors match ``pod``; None when that isn't known.
+
+        ``namespace_labels`` are those of the pod's namespace, from
+        Graph.namespace_labels(). ipBlock peers have no selectors: always None.
+        """
+        if self.ip_block:
+            return None
+        if self.has_namespace_selector is False:
+            in_namespace = pod.namespace == policy_namespace
+        else:
+            in_namespace = selector_matches(
+                self.namespace_selector, self.namespace_selector_expressions, namespace_labels,
+            )
+        return _all_match([
+            in_namespace,
+            selector_matches(self.pod_selector, self.pod_selector_expressions, pod.data.labels),
+        ])
 
 
 class NetworkPolicyRule(BaseModel):
@@ -130,6 +214,7 @@ class PodData(BaseModel):
     containers    : list[ContainerInfo] = []
     ready         : bool = False
     restart_count : int  = 0
+    host_network  : bool | None = None  # None: not recorded (older snapshot)
 
 
 class ServiceData(BaseModel):
@@ -156,6 +241,12 @@ class NetworkPolicyData(BaseModel):
     policy_types  : list[str] = []               
     ingress_rules : list[NetworkPolicyRule] = []
     egress_rules  : list[NetworkPolicyRule] = []
+    # None: not recorded (older snapshot)
+    pod_selector_expressions : list[SelectorExpression] | None = None
+
+    def selects_labels(self, labels: dict[str, str]) -> bool | None:
+        """Whether podSelector matches; None when unknown. Same namespace only."""
+        return selector_matches(self.pod_selector, self.pod_selector_expressions, labels)
 
 
 NodeData = Annotated[
@@ -227,6 +318,13 @@ class Graph(BaseModel):
     def nodes_by_namespace(self, namespace: str) -> list[GraphNode]:
         return [n for n in self.nodes if n.namespace == namespace]
 
+    def namespace_labels(self, name: str) -> dict[str, str] | None:
+        """Labels to match namespace selectors against; None if not in the graph."""
+        node = self.get_node(f"namespace/{name}")
+        if node is None:
+            return None
+        return {"kubernetes.io/metadata.name": name, **node.data.labels}
+
     def upsert_node(self, node: GraphNode) -> None:
         if node.id in self._node_index:
             idx = next(i for i, n in enumerate(self.nodes) if n.id == node.id)
@@ -260,6 +358,11 @@ class Graph(BaseModel):
             return None
         self.edges = [e for e in self.edges if e.id != edge_id]
         return edge
+
+    def replace_edges(self, edges: dict[str, GraphEdge]) -> None:
+        """Swaps in a complete set of edges, keyed by id. Readers see the old or the new one."""
+        self._edge_index = edges
+        self.edges = list(edges.values())
 
     def clear(self) -> None:
         self.nodes.clear()
